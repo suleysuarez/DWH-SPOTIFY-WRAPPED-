@@ -2,6 +2,9 @@
 
 Aplicación full-stack para sincronizar, analizar y visualizar el historial de Spotify en un Data Warehouse personal.
 
+**En línea:** [dwh-spotify-wrapped.vercel.app](https://dwh-spotify-wrapped.vercel.app) (frontend en Vercel, API en Render, base de datos en Neon).
+La app de Spotify está en modo desarrollo: solo pueden entrar las cuentas agregadas en *User Management*. El servidor gratuito puede tardar en responder la primera vez.
+
 **Proyecto académico — Universidad de Pamplona 2026-I**
 Autoras/es: Suley Suárez y Jhonatan Vera | Profesor: Juan Alejandro Carrillo Jaimes
 
@@ -14,37 +17,54 @@ Autoras/es: Suley Suárez y Jhonatan Vera | Profesor: Juan Alejandro Carrillo Ja
 | Frontend | React 19 + TypeScript + Vite + Tailwind CSS 4 + Wouter |
 | Backend | FastAPI + SQLAlchemy 2.0 + Alembic + PostgreSQL |
 | Auth | OAuth 2.0 PKCE (Spotify) + JWT HS256 (8h) |
-| ETL | Pipeline incremental: Extract → Transform → Load |
+| ETL | Extract → Transform → Load → enriquecimiento (completo semanal e incremental) |
+| Automatización | GitHub Actions |
+| Análisis | Jupyter, pandas, matplotlib, seaborn |
 | UI | Glassmorphism Premium Dark (#121212 + #1DB954) |
 
 ---
 
 ## Arquitectura General
 
+```mermaid
+flowchart LR
+    U[Navegador] <-->|HTTPS| F[Frontend React<br/>Vercel]
+    F <-->|REST + JWT| A[API FastAPI<br/>Render]
+    A <-->|SQL| D[(PostgreSQL Neon<br/>esquema dwh)]
+    A -->|OAuth PKCE y extracción| S[Spotify Web API]
+    A -->|géneros| L[Last.fm API]
+    G[GitHub Actions<br/>cada hora] -->|extracción| S
+    G -->|géneros| L
+    G -->|carga| D
+    N[Notebooks EDA] -->|lectura| D
 ```
-┌─────────────────────┐        ┌──────────────────────────┐
-│  React (Wouter)     │ JWT    │  FastAPI (puerto 8000)   │
-│  puerto 3000        │◄──────►│  /v1/auth, /v1/artists,  │
-│                     │        │  /v1/tracks, /v1/history, │
-│  /dashboard         │        │  /v1/profile, /v1/etl     │
-│  /profile           │        └──────────┬───────────────┘
-│  /etl               │                   │ SQLAlchemy
-└─────────────────────┘                   ▼
-                                ┌──────────────────────┐
-          Spotify API           │  PostgreSQL (Neon)   │
-          ◄─────────────────────│  schema dwh:         │
-          OAuth PKCE + REST     │  dim_users           │
-                                │  dim_artists         │
-                                │  dim_tracks          │
-                                │  fact_listening_hist │
-                                │  etl_audit           │
-                                └──────────────────────┘
-```
+
+## Modelo de datos (estrella)
+
+| Tabla | Tipo | Contenido |
+|---|---|---|
+| `fact_listening_history` | Hechos | Una fila por reproducción: `user_id`, `track_id`, `artist_id`, `played_at` (UTC), `hour_of_day`, `day_of_week`, `context_type`. Única por `(user_id, played_at)` |
+| `dim_users` | Dimensión | Perfil y tokens de Spotify |
+| `dim_artists` | Dimensión | Nombre, imagen, seguidores, `genres` (`TEXT[]`) |
+| `dim_tracks` | Dimensión | Canción, álbum, duración; referencia a su artista |
+| `etl_audit` | Auditoría | Estado, duración, contadores, cursor, tipo de carga y origen |
+
+`pkce_sessions` (esquema `public`) apoya la autenticación. Diagrama: [`backend/docs/DWH_DIAGRAMA.png`](backend/docs/DWH_DIAGRAMA.png).
+
+## Pipeline ETL
+
+1. **Extract:** renueva el token y pide perfil, top 50 de artistas y canciones, y reproducciones recientes desde el último cursor.
+2. **Transform:** mapea al esquema y deriva hora y día de la semana.
+3. **Load:** usuario → artistas → canciones → historial, sin duplicados.
+4. **Enriquecimiento:** imágenes, seguidores y géneros (Spotify o Last.fm). Al final restaura los géneros revisados de `backend/app/data/genre_overrides.json`.
+
+El ETL **completo** corre los lunes o en la primera ejecución de la semana; el resto son **incrementales**.
+Spotify solo entrega las últimas 50 reproducciones: lo que exceda ese número entre dos cargas se pierde.
 
 **Flujo OAuth:**
 1. Frontend → `GET /v1/auth/login` → recibe `authorization_url`
 2. Redirección a Spotify (el backend genera `code_verifier` y `code_challenge`)
-3. Spotify → `GET /v1/auth/callback?code=X&state=Y` → backend crea JWT
+3. Spotify → `GET /v1/auth/callback?code=X&state=Y` → el backend guarda al usuario y genera un código de un solo uso
 4. Frontend en `/callback?code=XC` → `POST /v1/auth/exchange` → guarda el JWT en `localStorage["app_token"]` → `/dashboard`
 
 ---
@@ -53,7 +73,7 @@ Autoras/es: Suley Suárez y Jhonatan Vera | Profesor: Juan Alejandro Carrillo Ja
 
 ### Requisitos
 
-- Node.js 22+ y pnpm
+- Node.js 22+ y pnpm (`corepack enable` si no está instalado)
 - Python 3.10+
 - PostgreSQL 14+ (o cuenta en [Neon](https://neon.tech))
 - Aplicación registrada en [Spotify Developer Dashboard](https://developer.spotify.com/dashboard)
@@ -78,6 +98,7 @@ SPOTIFY_REDIRECT_URI=http://localhost:8000/v1/auth/callback
 JWT_SECRET=...           # python -c "import secrets; print(secrets.token_hex(32))"
 FRONTEND_URL=http://localhost:3000
 ALLOW_HOSTS=http://localhost:3000
+LASTFM_API_KEY=...       # opcional: géneros de artistas
 ```
 
 Ejecutar migraciones e iniciar:
@@ -91,10 +112,11 @@ python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
 ```bash
 # Desde la raíz del proyecto
+corepack enable
 pnpm install
 ```
 
-Crear `frontend/.env.local` (o `.env`):
+Crear `.env.local` en la **raíz** del proyecto (sin él, el frontend usa el backend publicado):
 
 ```env
 VITE_API_URL=http://localhost:8000
@@ -103,17 +125,27 @@ VITE_API_URL=http://localhost:8000
 Iniciar:
 
 ```bash
-pnpm dev   # puerto 3000
+pnpm dev     # puerto 3000
+pnpm check   # tipos
+pnpm build   # producción
+```
+
+### 3. Pruebas
+
+```bash
+cd backend
+pytest tests/
 ```
 
 ---
 
 ## Flujo de Uso
 
-1. **Login:** Ir a `/login` → "Conectar con Spotify" → autorizar acceso → redirigido a `/dashboard`
-2. **ETL:** Ir a `/etl` → "Sincronizar Ahora" → esperar logs (~20-30s la primera vez)
-3. **Dashboard:** Ver top artistas/canciones, hora pico, géneros, estadísticas rápidas
-4. **Perfil:** Ver datos de la cuenta Spotify (avatar, email, país, seguidores)
+1. **Login:** "Conectar con Spotify" → autorizar → `/dashboard`.
+2. **ETL** (`/etl`): "Sincronizar Ahora", estado del DWH e historial con el origen de cada ejecución (Manual o Programada).
+3. **Dashboard:** indicadores, top de artistas y canciones, géneros, minutos, canción favorita, actividad por hora (hora local) y buscador.
+4. **Wrapped** (`/wrapped`): minutos, artista y canción favoritos y hora pico.
+5. **Perfil:** datos de la cuenta Spotify.
 
 ---
 
@@ -136,16 +168,33 @@ pnpm dev   # puerto 3000
 | POST | `/etl/run` | JWT | Disparar pipeline ETL completo |
 | GET | `/etl/status` | JWT | Estado del DWH + auditoría |
 | GET | `/etl/history` | JWT | Historial paginado de ejecuciones |
+| GET | `/etl/{run_id}/tracks` | JWT | Canciones de una ejecución |
+| POST | `/etl/backfill-artists` | JWT | Completa datos faltantes de artistas |
+| POST | `/etl/backfill-tracks` | JWT | Completa datos faltantes de canciones |
+| GET | `/search` | JWT | Busca artistas y canciones del propio historial |
 
 ---
 
 ## Sincronización automática
 
-`.github/workflows/sync-etl.yml` ejecuta `backend/scripts/sync_etl.py` cada hora (minuto 17) contra la base de producción.
-También se puede lanzar a mano desde **Actions → Sincronizar ETL → Run workflow**.
+`.github/workflows/sync-etl.yml` ejecuta `backend/scripts/sync_etl.py` contra la base de producción, programado **cada hora (minuto 17)**.
+GitHub no garantiza la hora: las ejecuciones programadas pueden retrasarse varias horas u omitirse. Para datos al día, usar **Sincronizar Ahora** en `/etl` o **Actions → Sincronizar ETL → Run workflow**.
 
-Secretos necesarios (**Settings → Secrets and variables → Actions**), con los mismos valores que Render:
+Secretos en el entorno **`SECRETS`** (**Settings → Environments**), con los mismos valores que Render:
 `DATABASE_URL`, `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, `JWT_SECRET`, `LASTFM_API_KEY`.
+
+El repositorio es público: los registros de Actions solo muestran un número de usuario y cuántas reproducciones nuevas hubo.
+
+---
+
+## Análisis exploratorio (EDA)
+
+| Notebook | Datos |
+|---|---|
+| [`notebooks/eda_spotify_vera_suarez.ipynb`](notebooks/eda_spotify_vera_suarez.ipynb) | Mayo 2026: cuatro preguntas e interpretación individual (horas en UTC) |
+| [`notebooks/eda_spotify_nov_2026.ipynb`](notebooks/eda_spotify_nov_2026.ipynb) | Noviembre 2026: datos recientes (horas de Colombia) |
+
+No guardar en las salidas consultas que muestren tokens o correos (`dim_users`).
 
 ---
 
@@ -164,7 +213,9 @@ Secretos necesarios (**Settings → Secrets and variables → Actions**), con lo
 
 **"No such table" en el backend:** Ejecutar `alembic upgrade head` y asegurarse que el schema `dwh` exista en PostgreSQL.
 
-**ETL falla:** Revisar logs en `/etl`. El access token de Spotify expira — hacer login nuevamente para obtener uno nuevo.
+**ETL falla:** Revisar logs en `/etl`. Si la sesión de Spotify expiró, cerrar sesión y volver a entrar.
+
+**La sincronización de Actions falla con `ArgumentError`:** los secretos están llegando vacíos; revisar que estén en el entorno `SECRETS`.
 
 **JWT expirado:** El token dura 8h. Hacer logout y volver a autenticarse con Spotify.
 
@@ -173,31 +224,27 @@ Secretos necesarios (**Settings → Secrets and variables → Actions**), con lo
 ## Estructura del Proyecto
 
 ```
-mi-spotify-wrapped-dwh/
+├── .github/workflows/    # ci.yml (pytest) y sync-etl.yml (ETL programado)
 ├── backend/              # FastAPI + SQLAlchemy + Alembic
 │   ├── app/
-│   │   ├── core/         # config.py, database.py, security.py (legacy)
-│   │   ├── models/       # models.py — todos los ORM del schema dwh
-│   │   ├── v1/           # Código activo
-│   │   │   ├── routers/  # auth, artists, tracks, history, profile, etl
-│   │   │   ├── services/ # auth_service, spotify_client, etl_service
-│   │   │   └── schemas/  # Pydantic request/response
-│   │   ├── routers/      # ⚠️ LEGACY — no montado en main.py
-│   │   ├── schemas/      # ⚠️ LEGACY
-│   │   ├── services/     # ⚠️ LEGACY
+│   │   ├── core/         # configuración, base de datos, middleware
+│   │   ├── data/         # genre_overrides.json (géneros revisados)
+│   │   ├── models/       # ORM del esquema dwh
+│   │   ├── v1/           # Código activo: routers, services, schemas
+│   │   ├── routers/ schemas/ services/   # ⚠️ LEGACY, no montados en main.py
 │   │   └── main.py
-│   └── migrations/       # Alembic versions
+│   ├── docs/             # documentación y diagrama del DWH
+│   ├── migrations/       # Alembic
+│   ├── scripts/          # sync_etl.py, backfill_artists.py
+│   └── tests/
 ├── frontend/             # React + Vite
+│   ├── public/           # imágenes y videos
 │   └── src/
-│       ├── pages/        # Login, Callback, Dashboard, Profile, Etl, NotFound
-│       ├── components/   # dashboard/, etl/, layout/, ui/
-│       ├── lib/          # api.ts, auth.ts, utils.ts
-│       ├── hooks/        # useApi, useComposition, useMobile, usePersistFn
-│       ├── types/        # artist, track, history, etl, user
-│       ├── router/       # ProtectedRoute
-│       ├── contexts/     # ThemeContext
-│       └── App.tsx, main.tsx
-├── server/               # Express — sirve build Vite en producción
+│       ├── pages/        # Login, Callback, Dashboard, Wrapped, Profile, Etl, errores
+│       ├── components/   # dashboard/ (sections/), etl/, layout/, ui/
+│       └── lib/ hooks/ types/ router/ contexts/
+├── notebooks/            # EDA
+├── server/               # Express (scaffold; Vercel sirve el build de Vite)
 ├── shared/               # Constantes compartidas (scaffold inicial)
-└── vite.config.ts        # Root Vite: root=frontend/, aliases @/@shared
+└── vite.config.ts        # root=frontend/, alias @ y @shared
 ```
