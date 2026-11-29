@@ -26,20 +26,11 @@ Autoras/es: Suley Suárez y Jhonatan Vera | Profesor: Juan Alejandro Carrillo Ja
 
 ## Arquitectura General
 
-```mermaid
-flowchart LR
-    U[Navegador] <-->|HTTPS| F[Frontend React<br/>Vercel]
-    F <-->|REST + JWT| A[API FastAPI<br/>Render]
-    A <-->|SQL| D[(PostgreSQL Neon<br/>esquema dwh)]
-    A -->|OAuth PKCE y extracción| S[Spotify Web API]
-    A -->|géneros| L[Last.fm API]
-    G[GitHub Actions<br/>cada hora] -->|extracción| S
-    G -->|géneros| L
-    G -->|carga| D
-    N[Notebooks EDA] -->|lectura| D
-```
+![Arquitectura: el navegador usa el frontend en Vercel, que consulta la API en Render; la API lee y carga el Data Warehouse en Neon con datos de Spotify y Last.fm, y GitHub Actions ejecuta el ETL programado](backend/docs/images/arquitectura.png)
 
 ## Modelo de datos (estrella)
+
+![Modelo estrella: fact_listening_history relacionada con dim_users, dim_artists y dim_tracks, más etl_audit y pkce_sessions](backend/docs/images/modelo-estrella.png)
 
 | Tabla | Tipo | Contenido |
 |---|---|---|
@@ -49,7 +40,7 @@ flowchart LR
 | `dim_tracks` | Dimensión | Canción, álbum, duración; referencia a su artista |
 | `etl_audit` | Auditoría | Estado, duración, contadores, cursor, tipo de carga y origen |
 
-`pkce_sessions` (esquema `public`) apoya la autenticación. Diagrama: [`backend/docs/DWH_DIAGRAMA.png`](backend/docs/DWH_DIAGRAMA.png).
+`pkce_sessions` (esquema `public`) apoya la autenticación. `dim_tracks` también referencia a `dim_artists`, y `etl_audit` guarda además el origen de cada ejecución (`trigger_source`).
 
 ## Pipeline ETL
 
